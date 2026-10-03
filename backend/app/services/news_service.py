@@ -12,7 +12,7 @@ class GNewsProvider:
         self.api_key = api_key
         self.base_url = "https://gnews.io/api/v4"
     
-    async def fetch_news(self, category: Optional[str] = None, query: Optional[str] = None) -> List[dict]:
+    async def fetch_news(self, category: Optional[str] = None, query: Optional[str] = None, limit: int = 20) -> List[dict]:
         if not self.api_key:
             logger.warning("No GNews API key configured, using demo data")
             return self._get_demo_news(category, query)
@@ -21,7 +21,8 @@ class GNewsProvider:
         category_queries = {
             "ai": "artificial intelligence OR AI OR generative AI OR machine learning",
             "india": "India OR Indian",
-            "medical": "health OR medicine OR medical OR healthcare OR disease OR clinical"
+            "medical": "health OR medicine OR medical OR healthcare OR disease OR clinical",
+            "environment": "environment OR climate OR sustainability OR green"
         }
         
         # Determine if we should use search instead of topic
@@ -34,30 +35,47 @@ class GNewsProvider:
             params = {
                 "apikey": self.api_key,
                 "lang": "en",
-                "max": 20
+                "max": 10
             }
             
             if actual_category and not use_search:
-                params["topic"] = self._map_category(actual_category)
+                params["category"] = self._map_category(actual_category)
             if actual_query:
                 params["q"] = actual_query
             
+            articles = []
+            pages_to_fetch = max(1, (limit + 9) // 10)
+            
             async with httpx.AsyncClient(verify=False) as client:
-                response = await client.get(url, params=params)
-                if response.status_code == 200:
-                    data = response.json()
-                    articles = []
-                    for article in data.get("articles", []):
-                        # Pass the original category for proper categorization
-                        articles.append(self._normalize_article(article, category))
-                    logger.info(f"Fetched {len(articles)} articles from GNews for category: {category}")
-                    return articles
-                else:
-                    logger.error(f"GNews API error: {response.status_code}")
-                    return self._get_demo_news(category, query)
+                for page in range(1, pages_to_fetch + 1):
+                    if page > 1:
+                        import asyncio
+                        await asyncio.sleep(1.1)
+                    params["page"] = page
+                    response = await client.get(url, params=params)
+                    if response.status_code == 200:
+                        data = response.json()
+                        page_articles = data.get("articles", [])
+                        for article in page_articles:
+                            # Pass the original category for proper categorization
+                            articles.append(self._normalize_article(article, category))
+                        
+                        if len(page_articles) < 10:
+                            break # No more pages available
+                    else:
+                        logger.error(f"GNews API error: {response.status_code}")
+                        if page == 1:
+                            return self._get_demo_news(category, query)
+                        break
+                        
+                logger.info(f"Fetched {len(articles)} articles from GNews for category: {category}")
+                return articles
         except Exception as e:
-            logger.error(f"Error fetching from GNews: {e}")
-            return self._get_demo_news(category, query)
+            import traceback
+            logger.error(f"Error fetching from GNews: {e}\n{traceback.format_exc()}")
+            if 'articles' not in locals() or not articles:
+                return self._get_demo_news(category, query)
+            return articles
     
     def _map_category(self, category: str) -> str:
         category_map = {
@@ -226,30 +244,31 @@ class GNewsProvider:
                 "entertainment": ["entertainment", "film", "cinema", "movie"],
                 "world": ["global", "world", "climate", "summit"],
                 "india": ["india", "indian", "bollywood"],
+                "environment": ["environment", "climate", "sustainability", "green"],
                 "general": []
             }
             
             keywords = category_keywords.get(category_lower, [])
             if keywords:
                 filtered = [a for a in demo_articles if any(kw in a["title"].lower() or kw in a["description"].lower() for kw in keywords)]
-                return filtered if filtered else demo_articles[:3]
-            return demo_articles
+                return [self._normalize_article(a, category) for a in (filtered if filtered else demo_articles[:3])]
+            return [self._normalize_article(a, category) for a in demo_articles]
         
         # Filter by query if provided
         if query:
             query_lower = query.lower()
             filtered = [a for a in demo_articles if query_lower in a["title"].lower() or query_lower in a["description"].lower()]
-            return filtered if filtered else demo_articles
+            return [self._normalize_article(a, category) for a in (filtered if filtered else demo_articles)]
         
-        return demo_articles
+        return [self._normalize_article(a, category) for a in demo_articles]
 
 
 class NewsService:
     def __init__(self):
         self.provider = GNewsProvider(settings.GNEWS_API_KEY)
     
-    async def fetch_news(self, category: Optional[str] = None, query: Optional[str] = None) -> List[dict]:
-        articles = await self.provider.fetch_news(category, query)
+    async def fetch_news(self, category: Optional[str] = None, query: Optional[str] = None, limit: int = 20) -> List[dict]:
+        articles = await self.provider.fetch_news(category, query, limit)
         return articles
     
     def normalize_article(self, article: dict) -> dict:

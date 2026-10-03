@@ -50,7 +50,7 @@ def get_latest_news():
         logger.info("Cache empty, fetching fresh news")
         try:
             import asyncio
-            raw_articles = asyncio.run(news_service.fetch_news(category="general"))
+            raw_articles = asyncio.run(news_service.fetch_news(category="general", limit=limit))
             
             processed_articles = []
             for raw_article in raw_articles:
@@ -82,23 +82,81 @@ def get_latest_news():
 @news_bp.route('/search/results', methods=['GET'])
 def search_news():
     """Search news by query."""
+    global news_cache, last_updated
     q = request.args.get('q', '')
     category = request.args.get('category')
+    sentiment = request.args.get('sentiment')
+    limit = int(request.args.get('limit', 20))
+    limit = min(max(limit, 1), 100)
     
     if len(q) < 2:
         return jsonify({"error": "Query must be at least 2 characters"}), 400
     
     query_lower = q.lower()
-    articles = [
+    
+    # 1. Search existing cache
+    local_articles = [
         a for a in news_cache
         if query_lower in a.get("title", "").lower()
         or query_lower in a.get("description", "").lower()
     ]
-    
     if category:
-        articles = [a for a in articles if a.get("category") == category]
+        local_articles = [a for a in local_articles if a.get("category") == category]
     
-    return jsonify(articles)
+    # 2. If we found results in cache, return them to avoid API hits
+    if len(local_articles) > 0:
+        logger.info(f"Search for '{q}' found {len(local_articles)} results in cache")
+        if sentiment:
+            local_articles = [a for a in local_articles if a.get("sentiment") == sentiment]
+        return jsonify(local_articles[:limit])
+        
+    # 3. Otherwise, fetch from GNews Search API
+    logger.info(f"Search for '{q}' not in cache, fetching from API")
+    try:
+        import asyncio
+        raw_articles = asyncio.run(news_service.fetch_news(query=q, category=category, limit=limit))
+        
+        processed_articles = []
+        for raw_article in raw_articles:
+            normalized = news_service.normalize_article(raw_article)
+            
+            # Analyze sentiment
+            text_to_analyze = normalized.get("content") or normalized.get("description") or normalized.get("title")
+            sentiment_result = analyze_sentiment(text_to_analyze)
+            if sentiment_result:
+                normalized["sentiment"] = sentiment_result["label"]
+                normalized["sentiment_score"] = sentiment_result["score"]
+            
+            processed_articles.append(normalized)
+            
+        # Deduplicate the fetched articles specifically for this response
+        req_seen_urls = set()
+        req_unique = []
+        for article in processed_articles:
+            if article.get("url") and article["url"] not in req_seen_urls:
+                req_seen_urls.add(article["url"])
+                req_unique.append(article)
+                
+        # Update global cache
+        seen_urls = {a.get("url") for a in news_cache if a.get("url")}
+        new_unique = []
+        for article in req_unique:
+            if article.get("url") and article["url"] not in seen_urls:
+                seen_urls.add(article["url"])
+                new_unique.append(article)
+                
+        # Prepend new unique articles to cache and cap at 200
+        news_cache = (new_unique + news_cache)[:200]
+        last_updated = datetime.now()
+        
+        if sentiment:
+            req_unique = [a for a in req_unique if a.get("sentiment") == sentiment]
+            
+        return jsonify(req_unique[:limit])
+        
+    except Exception as e:
+        logger.error(f"Error searching news for {q}: {e}")
+        return jsonify({"error": "Failed to search news", "details": str(e)}), 500
 
 
 @news_bp.route('/category/<category>', methods=['GET'])
@@ -112,7 +170,7 @@ def get_news_by_category(category):
     try:
         # Fetch fresh articles for this specific category
         import asyncio
-        raw_articles = asyncio.run(news_service.fetch_news(category=category))
+        raw_articles = asyncio.run(news_service.fetch_news(category=category, limit=limit))
         
         if not raw_articles:
             logger.warning(f"No articles returned for category: {category}")
@@ -156,7 +214,9 @@ def refresh_news():
     try:
         # Fetch new articles (general/top news)
         import asyncio
-        raw_articles = asyncio.run(news_service.fetch_news(category="general"))
+        limit = int(request.args.get('limit', 20))
+        limit = min(max(limit, 1), 100)
+        raw_articles = asyncio.run(news_service.fetch_news(category="general", limit=limit))
         
         processed_articles = []
         for raw_article in raw_articles:
