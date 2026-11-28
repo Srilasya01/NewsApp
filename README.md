@@ -2,6 +2,11 @@
 
 A simplified news website with live news, categorization, search, sentiment analysis, and automatic updates via polling.
 
+
+🔗 **Live Demo:** https://news-app-sand-eight.vercel.app
+
+> Note: the backend runs on a free tier, so the first load may take ~30-60 seconds.
+
 ## Features
 
 - **Live News Display**: Fetches news from GNews API with fallback to demo data
